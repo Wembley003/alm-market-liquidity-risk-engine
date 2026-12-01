@@ -3,6 +3,7 @@ Asset-Liability Management (ALM), Market Risk (VaR/ES) & Liquidity Stress Engine
 Aligned with Basel III (IRRBB, LCR) and CNBV regulatory standards for Mexican Banking.
 Author: Wembley Emmanuel Ibarra Tepato
 """
+import json
 import numpy as np
 import pandas as pd
 from scipy import stats
