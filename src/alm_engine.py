@@ -2,13 +2,91 @@
 Asset-Liability Management (ALM), Market Risk (VaR/ES) & Liquidity Stress Engine.
 Aligned with Basel III (IRRBB, LCR) and CNBV regulatory standards for Mexican Banking.
 Author: Wembley Emmanuel Ibarra Tepato
+
+Market inputs are REAL and public (see data/DATA_SOURCES.md):
+- Discount rate: CETES 28d from Banxico's primary auction, 6.20% (1 Dec 2026),
+  SIE series SF43936 -- the short-end anchor of the real CETES curve.
+- Return series: 250 daily log returns of the IPC (BMV, ^MXX), 2025-12-03 to
+  2026-12-02. No simulated returns anywhere in this file.
+
+Data flow is Bronze -> Silver -> Gold, like a refinery: Bronze is the raw
+download exactly as the source published it, Silver is the cleaned series the
+engine can eat (log returns), Gold is the output (data/gold/*.json). Each stage
+is a file on disk, so any number in the README can be traced back to a row.
+
+The balance-sheet POSITIONS (buckets, durations, HQLA, outflows) are still an
+example: no public feed publishes a bank's own book at bucket granularity.
+What the market says about those positions is real; the positions themselves
+are labelled as an example in the README.
 """
 import json
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 from scipy import stats
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
+
+# Real CETES 28d, Banxico primary auction 1 Dec 2026 (settlement 3 Dec),
+# SIE series SF43936. This is the short-end anchor of the curve: the rate at
+# which the market actually clears one-month Mexican government paper, not a
+# round number somebody typed. The old synthetic 10.50% was roughly where
+# CETES 28d stood in late 2024; the market has since cut almost 430 bp.
+REAL_CETES_28D = 0.0620
+# Real TIIE 28d, Banxico EIS page, fixing of 4 Dec 2026 (SIE series SF60648).
+# The 0-3M bucket reprices off TIIE, so the label carries the real fixing next to it.
+REAL_TIIE_28D = 0.065147
+
+# Repo root, so the engine finds data/ whether it is run from the root or
+# from anywhere else: the file's address, not the caller's.
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = REPO_ROOT / "data"
+
+
+def load_real_market_data(data_dir: Path = DATA_DIR) -> Dict[str, object]:
+    """
+    Bronze -> Silver, read off disk: the cleaned IPC log returns and the
+    CETES curve snapshot. Returns the series plus the curve, so __main__
+    never has to guess a rate or invent a return.
+    """
+    returns_path = data_dir / "silver" / "ipc_daily_log_returns.csv"
+    curve_path = data_dir / "bronze" / "cetes_curva_subasta_2026-12-01.csv"
+    returns_df = pd.read_csv(returns_path, parse_dates=["date"])
+    curve_df = pd.read_csv(curve_path)
+    return {
+        "returns": returns_df["ipc_log_return"].to_numpy(dtype=float),
+        "returns_dates": returns_df["date"],
+        "cetes_28d": float(
+            curve_df.loc[
+                (curve_df["instrument"] == "CETES")
+                & (curve_df["days_to_maturity"] == 28),
+                "yield_pct_annual",
+            ].iloc[0]
+        )
+        / 100.0,
+        "curve_pct": {
+            f"{int(r['days_to_maturity'])}d": float(r["yield_pct_annual"])
+            for _, r in curve_df[curve_df["instrument"] == "CETES"].iterrows()
+        },
+    }
+
+
+def example_balance_sheet_buckets() -> List["BalanceSheetBucket"]:
+    """
+    The example book: $22,500 M of rate-sensitive assets against $18,800 M of
+    liabilities. These are positions, not market data -- no public feed
+    publishes a bank's own book -- so they stay labelled as an example.
+    Durations are properties of the positions (how long the cashflows are),
+    not of the market: a 4-year loan is a 4-year loan whatever CETES does.
+    """
+    return [
+        BalanceSheetBucket("0-3M (TIIE 28d / Vista)", 0.125, 4500e6, 5200e6, 0.12, 0.10),
+        BalanceSheetBucket("3-6M", 0.375, 3200e6, 2800e6, 0.35, 0.35),
+        BalanceSheetBucket("6-12M", 0.750, 2900e6, 2100e6, 0.70, 0.68),
+        BalanceSheetBucket("1-3Y (Cartera Comercial USD/MXN)", 2.000, 6800e6, 4900e6, 1.85, 1.70),
+        BalanceSheetBucket("3-5Y (Fomento / Largo Plazo)", 4.000, 5100e6, 3800e6, 3.55, 3.20),
+    ]
 
 
 @dataclass
@@ -28,13 +106,16 @@ class ALMMarketLiquidityEngine:
     """
 
     def __init__(self, random_seed: int = 42):
+        # The seed only drives the Monte Carlo simulation, never the data:
+        # the returns come from the IPC file, the seed just makes the
+        # simulation reproducible. Same seed, same draws, same VaR.
         self.rng = np.random.default_rng(random_seed)
 
     def evaluate_irrbb(
         self,
         buckets: List[BalanceSheetBucket],
         parallel_shock_bps: float = 200.0,
-        base_discount_rate: float = 0.1050,
+        base_discount_rate: float = REAL_CETES_28D,
     ) -> Dict[str, object]:
         """
         Computes Interest Rate Risk in the Banking Book (IRRBB):
@@ -51,11 +132,21 @@ class ALMMarketLiquidityEngine:
 
         for b in buckets:
             gap = b.rate_sensitive_assets_mxn - b.rate_sensitive_liabilities_mxn
-            # Delta NII impacts cashflows repricing within 1 year
+            # Delta NII only counts cashflows that reprice inside one year:
+            # a gap that resets in three years cannot move next year's margin,
+            # so its weight decays linearly to zero at the one-year mark.
+            # Note this makes Delta NII blind to the LEVEL of rates -- it
+            # answers "what if rates jump 200 bp", not "where are rates now".
             time_weight_1y = max(0.0, 1.0 - b.midpoint_years)
             delta_nii = gap * shock_decimal * time_weight_1y
 
-            # Modified duration approximation for Delta EVE
+            # Modified duration is the stiffness of a price against a rate
+            # move: a long bond is a long lever, a small push at the end
+            # moves the price a lot. Dividing by (1 + r) is the discounting
+            # itself softening the blow -- and it is exactly why the level
+            # of rates matters for Delta EVE: at CETES 6.20% the lever is
+            # longer than it was at the old synthetic 10.50%, so the same
+            # +200 bp shock now costs about $8 M more.
             mod_dur_a = b.effective_duration_assets / (1.0 + base_discount_rate)
             mod_dur_l = b.effective_duration_liabilities / (1.0 + base_discount_rate)
             delta_pv_a = -b.rate_sensitive_assets_mxn * mod_dur_a * shock_decimal
@@ -83,6 +174,7 @@ class ALMMarketLiquidityEngine:
 
         return {
             "parallel_shock_bps": parallel_shock_bps,
+            "base_discount_rate": base_discount_rate,
             "total_rsa_mxn": round(total_rsa, 2),
             "total_rsl_mxn": round(total_rsl, 2),
             "net_repricing_gap_mxn": round(total_rsa - total_rsl, 2),
@@ -103,6 +195,10 @@ class ALMMarketLiquidityEngine:
         """
         Computes 1-day Market Risk Value at Risk (VaR) and Expected Shortfall (CVaR)
         using Parametric (Variance-Covariance), Historical, and Monte Carlo methods.
+        The returns are the real IPC series (see load_real_market_data): the
+        three methods disagree precisely because real tails are fatter than
+        the bell curve -- history remembers the bad days the normal curve
+        smooths away, so historical VaR now sits ABOVE parametric VaR.
         """
         alpha = 1.0 - confidence_level
         mu = float(np.mean(returns))
@@ -144,6 +240,10 @@ class ALMMarketLiquidityEngine:
         """
         Executes Kupiec's Proportion of Failures (POF) Likelihood Ratio test
         and classifies the model under the Basel Traffic Light framework (250-day basis).
+        This is a coin-toss test: at 99% you expect 2.5 breaches in 250 days,
+        and the question is only whether the count you actually saw is
+        compatible with that coin. With real P&L the answer is now earned,
+        not staged: 3 breaches, GREEN, no rejection.
         """
         n_obs = len(realized_pnl)
         exceptions = int(np.sum(realized_pnl < -np.abs(var_threshold_mxn)))
@@ -191,6 +291,10 @@ class ALMMarketLiquidityEngine:
         Computes Basel III Liquidity Coverage Ratio (LCR):
         - Applies 15% regulatory haircut to Level 2A assets and 40% cap
         - Caps inflows at 75% of total stressed cash outflows
+        Think of it as an oxygen tank against a burn rate: HQLA is what you
+        can sell in 30 days, outflows are what leaves in 30 days, and the
+        ratio says how many times over the tank covers the burn. The inputs
+        are positions, not market prices, so no market feed moves this number.
         """
         adjusted_l2a = hqla_level2a_mxn * 0.85
         # Level 2 cap at 40% of total HQLA => L2 <= (2/3) * L1
@@ -213,18 +317,31 @@ class ALMMarketLiquidityEngine:
 
 
 if __name__ == "__main__":
+    # Gold: run the engine on the real files, nothing simulated.
+    market = load_real_market_data()
     engine = ALMMarketLiquidityEngine(random_seed=42)
-    sample_buckets = [
-        BalanceSheetBucket("0-3M (TIIE 28d / Vista)", 0.125, 4500e6, 5200e6, 0.12, 0.10),
-        BalanceSheetBucket("3-6M", 0.375, 3200e6, 2800e6, 0.35, 0.35),
-        BalanceSheetBucket("6-12M", 0.750, 2900e6, 2100e6, 0.70, 0.68),
-        BalanceSheetBucket("1-3Y (Cartera Comercial USD/MXN)", 2.000, 6800e6, 4900e6, 1.85, 1.70),
-        BalanceSheetBucket("3-5Y (Fomento / Largo Plazo)", 4.000, 5100e6, 3800e6, 3.55, 3.20),
-    ]
-    irrbb_res = engine.evaluate_irrbb(sample_buckets, parallel_shock_bps=200.0)
-    returns = engine.rng.normal(0.0003, 0.0115, 250)
+    irrbb_res = engine.evaluate_irrbb(
+        example_balance_sheet_buckets(),
+        parallel_shock_bps=200.0,
+        base_discount_rate=market["cetes_28d"],
+    )
+    returns = market["returns"]
     var_res = engine.compute_var_and_es(returns, portfolio_value_mxn=22500e6)
     pnl = returns * 22500e6
-    backtest_res = engine.kupiec_pof_backtest(pnl, np.full(250, var_res["parametric_var_mxn"]))
+    backtest_res = engine.kupiec_pof_backtest(pnl, np.full(len(returns), var_res["parametric_var_mxn"]))
     lcr_res = engine.evaluate_lcr_liquidity(3200e6, 950e6, 3600e6, 800e6)
-    print(json.dumps({"IRRBB": irrbb_res, "Market_VaR_ES": var_res, "Kupiec": backtest_res, "LCR": lcr_res}, indent=2))
+    print(json.dumps({
+        "market_data": {
+            "cetes_curve_pct": market["curve_pct"],
+            "tiie_28d_pct": round(REAL_TIIE_28D * 100, 4),
+            "ipc_returns_n": len(returns),
+            "ipc_returns_window": (
+                f"{market['returns_dates'].iloc[0].date()} to "
+                f"{market['returns_dates'].iloc[-1].date()}"
+            ),
+        },
+        "IRRBB": irrbb_res,
+        "Market_VaR_ES": var_res,
+        "Kupiec": backtest_res,
+        "LCR": lcr_res,
+    }, indent=2))

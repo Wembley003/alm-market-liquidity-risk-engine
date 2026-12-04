@@ -1,0 +1,92 @@
+{
+  "curve": {
+    "cetes_28d": 0.062,
+    "cetes_91d": 0.0648,
+    "cetes_182d": 0.0665,
+    "cetes_364d": 0.0688,
+    "cetes_728d": 0.0777,
+    "tiie_28d": 0.065147,
+    "auction_date": "2026-12-01",
+    "settlement": "2026-12-03"
+  },
+  "irrbb_old_synthetic": {
+    "total_rsa": 22500.0,
+    "total_rsl": 18800.0,
+    "gap": 3700.0,
+    "d_nii": -3.25,
+    "d_eve": -198.32,
+    "d_eve_pct": -5.36,
+    "outlier": false
+  },
+  "irrbb_real": {
+    "total_rsa": 22500.0,
+    "total_rsl": 18800.0,
+    "gap": 3700.0,
+    "d_nii": -3.25,
+    "d_eve": -206.35,
+    "d_eve_pct": -5.58,
+    "outlier": false
+  },
+  "irrbb_real_detail": [
+    {
+      "bucket": "0-3M (TIIE 28d / Vista)",
+      "gap": -700.0,
+      "d_nii": -12.25,
+      "d_eve": -0.38
+    },
+    {
+      "bucket": "3-6M",
+      "gap": 400.0,
+      "d_nii": 5.0,
+      "d_eve": -2.64
+    },
+    {
+      "bucket": "6-12M",
+      "gap": 800.0,
+      "d_nii": 4.0,
+      "d_eve": -11.34
+    },
+    {
+      "bucket": "1-3Y (Cartera Comercial USD/MXN)",
+      "gap": 1900.0,
+      "d_nii": 0.0,
+      "d_eve": -80.04
+    },
+    {
+      "bucket": "3-5Y (Fomento / Largo Plazo)",
+      "gap": 1300.0,
+      "d_nii": 0.0,
+      "d_eve": -111.96
+    }
+  ],
+  "returns": {
+    "n": 250,
+    "mean": 0.000487,
+    "sd": 0.010728,
+    "min": -0.0309,
+    "max": 0.036,
+    "window": "2025-12-03 to 2026-12-02"
+  },
+  "var_es": {
+    "parametric_var": 550.6,
+    "parametric_es": 632.4,
+    "historical_var": 560.2,
+    "historical_es": 660.42,
+    "monte_carlo_var": 553.4,
+    "monte_carlo_es": 636.14
+  },
+  "kupiec": {
+    "exceptions": 3,
+    "expected": 2.5,
+    "lr": 0.0949,
+    "p_value": 0.758,
+    "reject_5pct": false,
+    "zone": "GREEN"
+  },
+  "lcr": {
+    "hqla": 4007.5,
+    "net_outflows": 2800.0,
+    "lcr_pct": 143.12,
+    "survival_days": 42.9
+  }
+}
